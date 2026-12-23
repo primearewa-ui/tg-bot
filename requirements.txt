@@ -1,0 +1,3 @@
+fastapi
+httpx
+pillow>=10.1
