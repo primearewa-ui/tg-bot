@@ -477,6 +477,11 @@ async def route(m):
                              [[btn("✅ Send", f"bc:{target['message_id']}:0")]])
     await handle(m)
 
+# AdsGram requires a reward address. Nothing is rewarded.
+@app.get("/reward")
+def reward():
+    return {"ok": True}
+
 @app.post("/webhook")
 async def webhook(req: Request):
     if req.headers.get("x-telegram-bot-api-secret-token") != SECRET:
