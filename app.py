@@ -1,4 +1,4 @@
-import io, os, json, time, logging, asyncio, subprocess, tempfile
+import io, os, json, time, html, logging, asyncio, subprocess, tempfile
 import imageio_ffmpeg
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -72,7 +72,7 @@ def webp(img, limit):
 async def add_to_pack(user, data, fmt="static"):
     bot = (await tg("getMe"))["result"]["username"]
     sticker = {"sticker": "attach://file", "format": fmt, "emoji_list": ["😀"]}
-    files = {"file": ("s.webm" if fmt == "video" else "s.webp", data)}
+    files = {"file": ("s.webm", data, "video/webm") if fmt == "video" else ("s.webp", data, "image/webp")}
     for n in range(1, 11):
         name = f"u{user['id']}_{n}_by_{bot}"
         pack = await tg("getStickerSet", {"name": name})
@@ -86,7 +86,12 @@ async def add_to_pack(user, data, fmt="static"):
                                              "sticker": json.dumps(sticker)}, files)
         else:
             continue
-        return f"https://t.me/addstickers/{name}" if r["ok"] else None
+        if r["ok"]:
+            return f"https://t.me/addstickers/{name}"
+        # Show the owner Telegram's reason
+        if user["id"] == ADMIN:
+            await say(user["id"], f"Pack error: {html.escape(r.get('description', 'unknown'))}")
+        return None
 
 async def download(file_id):
     info = (await tg("getFile", {"file_id": file_id}))["result"]
