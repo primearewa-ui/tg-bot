@@ -1,4 +1,4 @@
-import io, os, json, time, html, logging, asyncio, subprocess, tempfile
+import io, os, json, time, html, random, logging, asyncio, subprocess, tempfile
 import imageio_ffmpeg
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -17,7 +17,8 @@ async def tg(method, data=None, files=None):
         logging.warning("%s: %s", method, r.get("description"))
     return r
 
-FX = {"party": "5046509860389126442", "fire": "5104841245755180586", "love": "5159385139981059251"}
+FX = {"party": "5046509860389126442", "fire": "5104841245755180586", "love": "5159385139981059251", "like": "5107584321108051014"}
+GROUP = "https://t.me/ReceiptGenOfficial"
 
 async def say(chat, text, buttons=None, effect=None, keyboard=None):
     data = {"chat_id": chat, "text": text, "parse_mode": "HTML"}
@@ -25,6 +26,8 @@ async def say(chat, text, buttons=None, effect=None, keyboard=None):
         data["reply_markup"] = {"inline_keyboard": buttons}
     if keyboard:
         data["reply_markup"] = {"keyboard": keyboard, "resize_keyboard": True, "is_persistent": True}
+    if not effect and int(chat) > 0:
+        effect = random.choice(list(FX))
     if effect:
         data["message_effect_id"] = FX[effect]
     r = await tg("sendMessage", data)
@@ -114,12 +117,12 @@ MENU = [[btn("🎨 Style", "style"), btn("📦 My Pack", "pack")],
         [btn("📣 Share", "share")]]
 
 KEYS = [["✨ Create", "✍️ Text Sticker"], ["📦 My Pack", "🎨 Style"],
-        ["👤 Profile", "🎁 Invite"], ["⭐ Premium", "❓ Help"]]
+        ["👤 Profile", "🎁 Invite"], ["⭐ Premium", "❓ Help"], ["📢 Updates Group"]]
 
 async def welcome(chat):
     await say(chat, "💎 <b>S T I C K O R A</b> 💎\n<i>Your photos. Your stickers.</i>\n\n"
                     "📸 Send a <b>photo</b> for a sticker\n✍️ Send <b>words</b> for a text sticker\n"
-                    "🎬 <b>⭐ Premium:</b> videos and GIFs become animated stickers\n"
+                    "🎬 <b>⭐ Premium:</b> videos and GIFs become animated stickers, no ads\n"
                     "🎁 Invite 3 friends, get 3 days Premium free\n\n👇 Use the menu below",
               effect="party", keyboard=KEYS)
 
@@ -147,6 +150,31 @@ def text_sticker(text):
     img.putalpha(mask)
     return img
 
+AD_BLOCK = os.getenv("ADSGRAM_BLOCK_ID", "").removeprefix("bot-")
+AD_TOKEN = os.getenv("ADSGRAM_TOKEN", "")
+LINE = "━━━━━━━━━━━━━━"
+
+async def show_ad(chat, uid):
+    # No ads for Premium or the owner, and at most one per user every 10 minutes
+    if not (AD_BLOCK and AD_TOKEN) or uid == ADMIN or await redis("EXISTS", f"pro:{uid}"):
+        return
+    if not await redis("SET", f"adwait:{uid}", 1, "NX", "EX", 600):
+        return
+    try:
+        r = await http.get("https://api.adsgram.ai/advbot", timeout=8,
+                           params={"tgid": uid, "blockid": AD_BLOCK, "language": "en", "token": AD_TOKEN})
+        ad = r.json()
+        rows = [[{"text": ad["button_name"], "url": ad["click_url"]}]]
+        data = {"chat_id": chat, "parse_mode": "HTML", "protect_content": True,
+                "reply_markup": {"inline_keyboard": rows}}
+        if ad.get("image_url"):
+            await tg("sendPhoto", {**data, "photo": ad["image_url"], "caption": ad["text_html"]})
+        else:
+            await tg("sendMessage", {**data, "text": ad["text_html"]})
+        await redis("INCR", "stats:ads")
+    except Exception:
+        logging.info("no ad available")
+
 async def finish(chat, user, img):
     data = webp(img, 500_000)
     keys = {"inline_keyboard": [[btn("🟢 WhatsApp", "wa"), btn("🎨 Style", "style")]]}
@@ -158,11 +186,13 @@ async def finish(chat, user, img):
     if not link:
         return await say(chat, "I couldn't save it to your pack. Please try again.")
     rows = [[{"text": "📦 Open my pack", "url": link}]]
-    note = "✅ Saved to your pack!"
+    note = f"💎 <b>STICKER READY</b>\n{LINE}\n✅ Saved to your pack"
     if count % 3 == 1 and not await redis("EXISTS", f"pro:{user['id']}"):
         note += "\n\n💎 <i>Want it to move? Premium makes animated stickers.</i>"
         rows.append([btn("⭐ See Premium", "premium")])
-    await say(chat, note, rows)
+    await say(chat, note, rows, effect="party")
+    if count % 3 == 0:
+        await show_ad(chat, user['id'])
 
 async def handle(m):
     chat, user = m["chat"]["id"], m["from"]
@@ -280,8 +310,9 @@ async def admin(chat):
     made = await redis("GET", "stats:stickers") or 0
     pros = await redis("ZCOUNT", "pros", now, "+inf")
     await say(chat, f"🛠 <b>ADMIN DASHBOARD</b>\n\n👥 Users: <b>{users}</b>\n🔥 Active 24h: <b>{today}</b>\n"
-                    f"🖼 Stickers: <b>{made}</b>\n⭐ Premium: <b>{pros}</b>\n\n"
+                    f"🖼 Stickers: <b>{made}</b>\n⭐ Premium: <b>{pros}</b>\n📢 Ads shown: <b>{await redis('GET', 'stats:ads') or 0}</b>\n\n"
                     "<code>/give @username 30</code>\n<code>/remove @username</code>\n"
+                    "<code>/group LINK</code> change the updates group\n"
                     "Reply to a message with /broadcast",
               [[btn("👥 Users", "users:0"), btn("🔄 Refresh", "admin")]], effect="fire")
 
@@ -389,6 +420,15 @@ async def route(m):
             "reply_markup": {"inline_keyboard": [[btn("🗑 Delete", "del")]]}})
     parts = text.split()
     cmd = parts[0] if parts else ""
+    if text == "📢 Updates Group":
+        link = await redis("GET", "group") or GROUP
+        return await say(chat, "📢 <b>Stay updated</b>\nNew features and news are posted here.",
+                         [[{"text": "✨ Join our group", "url": link}]], effect="party")
+    if uid == ADMIN and cmd == "/group":
+        if len(parts) == 2 and parts[1].startswith("https://t.me/"):
+            await redis("SET", "group", parts[1])
+            return await say(chat, "✅ Group link updated.")
+        return await say(chat, "Use: <code>/group https://t.me/yourgroup</code>")
     if text == "✨ Create":
         return await say(chat, "📸 Send me a photo. Add a caption if you like.")
     if text == "✍️ Text Sticker":
@@ -417,6 +457,7 @@ async def route(m):
     if cmd == "/terms":
         return await say(chat, "Paid Premium renews every 30 days until cancelled in Telegram settings. "
                                "We store your Telegram ID, name or username to run the bot. "
+                               "We show sponsored messages and share your Telegram ID with our ad partner, AdsGram. "
                                "Only upload content you may use.")
     if cmd == "/paysupport":
         return await say(chat, f"Payment problem? Contact {os.getenv('SUPPORT_CONTACT', 'the bot owner')}")
