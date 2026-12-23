@@ -17,11 +17,20 @@ async def tg(method, data=None, files=None):
         logging.warning("%s: %s", method, r.get("description"))
     return r
 
-async def say(chat, text, buttons=None):
+FX = {"party": "5046509860389126442", "fire": "5104841245755180586", "love": "5159385139981059251"}
+
+async def say(chat, text, buttons=None, effect=None, keyboard=None):
     data = {"chat_id": chat, "text": text, "parse_mode": "HTML"}
     if buttons:
         data["reply_markup"] = {"inline_keyboard": buttons}
-    await tg("sendMessage", data)
+    if keyboard:
+        data["reply_markup"] = {"keyboard": keyboard, "resize_keyboard": True, "is_persistent": True}
+    if effect:
+        data["message_effect_id"] = FX[effect]
+    r = await tg("sendMessage", data)
+    if effect and not r.get("ok"):
+        del data["message_effect_id"]
+        await tg("sendMessage", data)
 
 def make_sticker(raw, caption, style="rounded"):
     img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGBA")
@@ -104,11 +113,56 @@ MENU = [[btn("🎨 Style", "style"), btn("📦 My Pack", "pack")],
         [btn("⭐ Premium", "premium"), btn("❓ Help", "help")],
         [btn("📣 Share", "share")]]
 
+KEYS = [["✨ Create", "✍️ Text Sticker"], ["📦 My Pack", "🎨 Style"],
+        ["👤 Profile", "🎁 Invite"], ["⭐ Premium", "❓ Help"]]
+
 async def welcome(chat):
-    await say(chat, "✨ <b>STICKORA</b> ✨\n<i>Your photos. Your stickers.</i>\n\n"
-                    "🆓 <b>Free</b>\n• Photo stickers with captions\n• 3 styles\n• WhatsApp images\n\n"
-                    "⭐ <b>Premium</b>\n• Animated stickers from videos and GIFs\n\n"
-                    "📸 <b>Send a photo to start!</b>", MENU)
+    await say(chat, "💎 <b>S T I C K O R A</b> 💎\n<i>Your photos. Your stickers.</i>\n\n"
+                    "📸 Send a <b>photo</b> for a sticker\n✍️ Send <b>words</b> for a text sticker\n"
+                    "🎬 <b>⭐ Premium:</b> videos and GIFs become animated stickers\n"
+                    "🎁 Invite 3 friends, get 3 days Premium free\n\n👇 Use the menu below",
+              effect="party", keyboard=KEYS)
+
+def text_sticker(text):
+    text = " ".join(text.split())[:80]
+    grad = Image.new("RGB", (2, 2))
+    grad.putdata([(91, 33, 182), (147, 45, 180), (147, 45, 180), (236, 72, 153)])
+    img = grad.resize((512, 384), Image.BILINEAR).convert("RGBA")
+    d = ImageDraw.Draw(img)
+    for size in range(84, 19, -4):
+        font, lines = ImageFont.load_default(size), [""]
+        for word in text.split():
+            trial = f"{lines[-1]} {word}".strip()
+            if lines[-1] and d.textlength(trial, font=font) > 440:
+                lines.append(word)
+            else:
+                lines[-1] = trial
+        box = d.multiline_textbbox((0, 0), "\n".join(lines), font=font)
+        if box[2] - box[0] <= 450 and box[3] - box[1] <= 310:
+            break
+    d.multiline_text((256, 192), "\n".join(lines), font=font, anchor="mm", align="center",
+                     fill="white", stroke_width=2, stroke_fill="white")
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 511, 383), 56, fill=255)
+    img.putalpha(mask)
+    return img
+
+async def finish(chat, user, img):
+    data = webp(img, 500_000)
+    keys = {"inline_keyboard": [[btn("🟢 WhatsApp", "wa"), btn("🎨 Style", "style")]]}
+    await tg("sendSticker", {"chat_id": chat, "reply_markup": json.dumps(keys)},
+             {"sticker": ("s.webp", data, "image/webp")})
+    await redis("INCR", "stats:stickers")
+    count = await redis("INCR", f"made:{user['id']}")
+    link = await add_to_pack(user, data)
+    if not link:
+        return await say(chat, "I couldn't save it to your pack. Please try again.")
+    rows = [[{"text": "📦 Open my pack", "url": link}]]
+    note = "✅ Saved to your pack!"
+    if count % 3 == 1 and not await redis("EXISTS", f"pro:{user['id']}"):
+        note += "\n\n💎 <i>Want it to move? Premium makes animated stickers.</i>"
+        rows.append([btn("⭐ See Premium", "premium")])
+    await say(chat, note, rows)
 
 async def handle(m):
     chat, user = m["chat"]["id"], m["from"]
@@ -118,21 +172,15 @@ async def handle(m):
     elif doc.get("mime_type") in ("image/png", "image/jpeg", "image/webp"):
         file_id = doc["file_id"]
     else:
-        return await welcome(chat)
+        text = m.get("text", "")
+        if not text or text.startswith("/"):
+            return await welcome(chat)
+        return await finish(chat, user, text_sticker(text))
     if doc.get("file_size", 0) > 8_000_000:
         return await say(chat, "That file is too big. Send it as a normal photo.")
     await tg("sendChatAction", {"chat_id": chat, "action": "choose_sticker"})
     style = await redis("GET", f"style:{user['id']}") or "rounded"
-    data = webp(make_sticker(await download(file_id), m.get("caption", ""), style), 500_000)
-    keys = {"inline_keyboard": [[btn("🟢 WhatsApp", "wa"), btn("🎨 Style", "style")]]}
-    await tg("sendSticker", {"chat_id": chat, "reply_markup": json.dumps(keys)},
-             {"sticker": ("s.webp", data, "image/webp")})
-    await redis("INCR", "stats:stickers")
-    link = await add_to_pack(user, data)
-    if link:
-        await say(chat, "✅ Saved to your pack!", [[{"text": "📦 Open my pack", "url": link}]])
-    else:
-        await say(chat, "I couldn't save it to your pack. Please try again.")
+    await finish(chat, user, make_sticker(await download(file_id), m.get("caption", ""), style))
 
 ADMIN = int(os.getenv("ADMIN_ID", "0"))
 PRICE = 100  # Stars per 30 days
@@ -208,7 +256,7 @@ async def premium(chat, uid):
     ttl = await redis("TTL", f"pro:{uid}")
     if uid == ADMIN or ttl > 0:
         left = "Owner access" if uid == ADMIN else f"{ttl // 86400 + 1} days left"
-        return await say(chat, f"⭐ <b>Premium active</b> ({left})\nSend a short video or GIF.")
+        return await say(chat, f"⭐ <b>Premium active</b> ({left})\nSend a short video or GIF.", effect="fire")
     await buy(chat)
 
 async def give(target, days):
@@ -226,13 +274,49 @@ async def give(target, days):
     await say(ADMIN, "✅ Done.")
 
 async def admin(chat):
+    now = int(time.time())
     users = await redis("SCARD", "users")
+    today = await redis("ZCOUNT", "seen", now - 86400, "+inf")
     made = await redis("GET", "stats:stickers") or 0
-    pros = await redis("ZCOUNT", "pros", int(time.time()), "+inf")
-    await say(chat, f"🛠 <b>Admin panel</b>\n\n👥 Users: {users}\n🖼 Photo stickers: {made}\n⭐ Premium: {pros}\n\n"
-                    "<code>/give @username 30</code> add Premium days\n"
-                    "<code>/remove @username</code> remove Premium\n"
-                    "Reply to a message with /broadcast")
+    pros = await redis("ZCOUNT", "pros", now, "+inf")
+    await say(chat, f"🛠 <b>ADMIN DASHBOARD</b>\n\n👥 Users: <b>{users}</b>\n🔥 Active 24h: <b>{today}</b>\n"
+                    f"🖼 Stickers: <b>{made}</b>\n⭐ Premium: <b>{pros}</b>\n\n"
+                    "<code>/give @username 30</code>\n<code>/remove @username</code>\n"
+                    "Reply to a message with /broadcast",
+              [[btn("👥 Users", "users:0"), btn("🔄 Refresh", "admin")]], effect="fire")
+
+async def user_list(page):
+    ids = await redis("ZREVRANGE", "seen", page * 20, page * 20 + 19)
+    if not ids:
+        return await say(ADMIN, "No more users.")
+    names = await redis("HMGET", "names", *ids)
+    lines = [f"{page * 20 + i + 1}. {html.escape(n or 'unknown')} · <code>{u}</code>"
+             for i, (u, n) in enumerate(zip(ids, names))]
+    await say(ADMIN, "👥 <b>Recent users</b>\n\n" + "\n".join(lines),
+              [[btn("Next ▶️", f"users:{page + 1}")]] if len(ids) == 20 else None)
+
+async def profile(chat, uid):
+    made = await redis("GET", f"made:{uid}") or 0
+    invites = await redis("GET", f"refs:{uid}") or 0
+    ttl = await redis("TTL", f"pro:{uid}")
+    plan = "💎 Premium" if ttl > 0 or uid == ADMIN else "🆓 Free"
+    await say(chat, f"👤 <b>Your profile</b>\n\nPlan: {plan}\n🖼 Stickers made: {made}\n🎁 Friends invited: {invites}")
+
+async def invite(chat, uid):
+    link = f"https://t.me/{await bot_name()}?start=ref_{uid}"
+    url = f"https://t.me/share/url?url={link}&text=Make%20your%20own%20stickers"
+    await say(chat, f"🎁 <b>Invite 3 friends = 3 days Premium</b>\n\n{link}",
+              [[{"text": "📣 Share my link", "url": url}]], effect="love")
+
+async def referred(uid, ref):
+    if not ref.isdigit() or int(ref) == uid or not await redis("SISMEMBER", "users", ref):
+        return
+    count = await redis("INCR", f"refs:{ref}")
+    if count % 3 == 0 and count <= 30:
+        seconds = max(await redis("TTL", f"pro:{ref}"), 0) + 3 * 86400
+        await redis("SET", f"pro:{ref}", 1, "EX", seconds)
+        await redis("ZADD", "pros", int(time.time()) + seconds, ref)
+        await say(int(ref), "🎉 3 friends joined. You got <b>3 days of Premium</b>!", effect="party")
 
 async def button(c):
     data, uid, msg = c["data"], c["from"]["id"], c["message"]
@@ -274,15 +358,25 @@ async def button(c):
         if sticker.get("set_name", "").startswith(f"u{uid}_"):
             r = await tg("deleteStickerFromSet", {"sticker": sticker["file_id"]})
             await say(chat, "🗑 Deleted." if r["ok"] else "Already removed.")
+    elif data == "admin" and uid == ADMIN:
+        await admin(chat)
+    elif data.startswith("users:") and uid == ADMIN:
+        await user_list(int(data[6:]))
     elif data.startswith("bc:") and uid == ADMIN:
         _, msg_id, cursor = data.split(":")
         await broadcast(int(msg_id), cursor)
 
 async def route(m):
     chat, uid, text = m["chat"]["id"], m["from"]["id"], m.get("text", "")
-    await redis("SADD", "users", uid)
-    if name := m["from"].get("username"):
+    new = await redis("SADD", "users", uid)
+    name = m["from"].get("username")
+    if name:
         await redis("SET", f"name:{name.lower()}", uid)
+    label = f"@{name}" if name else m["from"].get("first_name", "no name")[:30]
+    await redis("HSET", "names", uid, label)
+    await redis("ZADD", "seen", int(time.time()), uid)
+    if new and text.startswith("/start ref_"):
+        await referred(uid, text[11:])
     doc = m.get("document", {})
     v = m.get("video") or m.get("animation") or (doc if doc.get("mime_type", "").startswith("video/") else None)
     if v:
@@ -295,12 +389,34 @@ async def route(m):
             "reply_markup": {"inline_keyboard": [[btn("🗑 Delete", "del")]]}})
     parts = text.split()
     cmd = parts[0] if parts else ""
+    if text == "✨ Create":
+        return await say(chat, "📸 Send me a photo. Add a caption if you like.")
+    if text == "✍️ Text Sticker":
+        return await say(chat, "✍️ Type your words and send them.")
+    if text == "📦 My Pack":
+        return await button({"data": "pack", "from": m["from"], "message": m})
+    if text == "🎨 Style":
+        return await button({"data": "style", "from": m["from"], "message": m})
+    if text == "❓ Help":
+        return await button({"data": "help", "from": m["from"], "message": m})
+    if text == "👤 Profile" or cmd == "/profile":
+        return await profile(chat, uid)
+    if text == "🎁 Invite" or cmd == "/invite":
+        return await invite(chat, uid)
+    if text == "⭐ Premium":
+        return await premium(chat, uid)
+    if cmd == "/setup" and uid == ADMIN:
+        cmds = {"start": "Menu", "premium": "Premium", "profile": "My profile",
+                "invite": "Free Premium", "terms": "Terms", "paysupport": "Payment help"}
+        await tg("setMyCommands", {"commands": [{"command": k, "description": v} for k, v in cmds.items()]})
+        return await say(chat, "✅ Commands updated.")
     if cmd == "/id":
         return await say(chat, f"Your ID: <code>{uid}</code>")
     if cmd == "/premium":
         return await premium(chat, uid)
     if cmd == "/terms":
         return await say(chat, "Paid Premium renews every 30 days until cancelled in Telegram settings. "
+                               "We store your Telegram ID, name or username to run the bot. "
                                "Only upload content you may use.")
     if cmd == "/paysupport":
         return await say(chat, f"Payment problem? Contact {os.getenv('SUPPORT_CONTACT', 'the bot owner')}")
