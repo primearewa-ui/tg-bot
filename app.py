@@ -1,4 +1,4 @@
-import io, os, json, logging, asyncio, subprocess, tempfile
+import io, os, json, time, logging, asyncio, subprocess, tempfile
 import imageio_ffmpeg
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -23,17 +23,24 @@ async def say(chat, text, buttons=None):
         data["reply_markup"] = {"inline_keyboard": buttons}
     await tg("sendMessage", data)
 
-def make_sticker(raw, caption):
+def make_sticker(raw, caption, style="rounded"):
     img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGBA")
-    img = ImageOps.contain(img, (488, 488), Image.LANCZOS)
-    w, h = img.width + 24, img.height + 24
-    mask = Image.new("L", img.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, img.width - 1, img.height - 1), 36, fill=255)
-    card = Image.new("RGBA", (w, h))
-    ImageDraw.Draw(card).rounded_rectangle((0, 0, w - 1, h - 1), 46, fill="white")
-    card.paste(img, (12, 12), Image.composite(img.getchannel("A"), mask, mask))
-    # Telegram needs one side to be exactly 512
-    card = ImageOps.contain(card, (512, 512), Image.LANCZOS)
+    if style == "plain":
+        card = ImageOps.contain(img, (512, 512), Image.LANCZOS)
+    else:
+        round_ = style == "circle"
+        img = (ImageOps.fit if round_ else ImageOps.contain)(img, (488, 488), Image.LANCZOS)
+        w, h = img.width + 24, img.height + 24
+        def shape(size, radius):
+            m = Image.new("L", size, 0)
+            d = ImageDraw.Draw(m)
+            box = (0, 0, size[0] - 1, size[1] - 1)
+            d.ellipse(box, fill=255) if round_ else d.rounded_rectangle(box, radius, fill=255)
+            return m
+        card = Image.new("RGBA", (w, h))
+        card.paste((255, 255, 255, 255), (0, 0), shape((w, h), 46))
+        card.paste(img, (12, 12), Image.composite(img.getchannel("A"), shape(img.size, 36), shape(img.size, 36)))
+        card = ImageOps.contain(card, (512, 512), Image.LANCZOS)
     if caption:
         draw = ImageDraw.Draw(card)
         text = " ".join(caption.split())[:60].upper()
@@ -81,6 +88,23 @@ async def add_to_pack(user, data, fmt="static"):
             continue
         return f"https://t.me/addstickers/{name}" if r["ok"] else None
 
+async def download(file_id):
+    info = (await tg("getFile", {"file_id": file_id}))["result"]
+    return (await http.get(f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}")).content
+
+def btn(text, data):
+    return {"text": text, "callback_data": data}
+
+MENU = [[btn("🎨 Style", "style"), btn("📦 My Pack", "pack")],
+        [btn("⭐ Premium", "premium"), btn("❓ Help", "help")],
+        [btn("📣 Share", "share")]]
+
+async def welcome(chat):
+    await say(chat, "✨ <b>STICKORA</b> ✨\n<i>Your photos. Your stickers.</i>\n\n"
+                    "🆓 <b>Free</b>\n• Photo stickers with captions\n• 3 styles\n• WhatsApp images\n\n"
+                    "⭐ <b>Premium</b>\n• Animated stickers from videos and GIFs\n\n"
+                    "📸 <b>Send a photo to start!</b>", MENU)
+
 async def handle(m):
     chat, user = m["chat"]["id"], m["from"]
     doc = m.get("document", {})
@@ -89,35 +113,21 @@ async def handle(m):
     elif doc.get("mime_type") in ("image/png", "image/jpeg", "image/webp"):
         file_id = doc["file_id"]
     else:
-        return await say(chat, "✨ <b>Stickora</b>\n\n📸 Send me a photo.\n"
-                               "✍️ Add a caption to put text on it.\n"
-                               "📦 I'll save it to your own sticker pack.\n\n"
-                               "Only use photos you have permission to share.",
-                         [[{"text": "⭐ Premium: animated stickers", "callback_data": "buy"}]])
-    await tg("sendChatAction", {"chat_id": chat, "action": "choose_sticker"})
-    info = (await tg("getFile", {"file_id": file_id}))["result"]
-    if info.get("file_size", 0) > 8_000_000:
+        return await welcome(chat)
+    if doc.get("file_size", 0) > 8_000_000:
         return await say(chat, "That file is too big. Send it as a normal photo.")
-    raw = (await http.get(f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}")).content
-    img = make_sticker(raw, m.get("caption", ""))
-    data = webp(img, 500_000)
-    await tg("sendSticker", {"chat_id": chat}, {"sticker": ("s.webm" if fmt == "video" else "s.webp", data)})
-
-    # Square PNG file for making the sticker in WhatsApp
-    square = Image.new("RGBA", (512, 512))
-    square.paste(img, ((512 - img.width) // 2, (512 - img.height) // 2))
-    png = io.BytesIO()
-    square.save(png, "PNG", optimize=True)
-    await tg("sendDocument", {"chat_id": chat, "caption":
-             "🟢 WhatsApp: save this image, open the sticker tray, tap Create, "
-             "choose it, then use Add to sticker pack."},
-             {"document": ("whatsapp-sticker.png", png.getvalue(), "image/png")})
-
+    await tg("sendChatAction", {"chat_id": chat, "action": "choose_sticker"})
+    style = await redis("GET", f"style:{user['id']}") or "rounded"
+    data = webp(make_sticker(await download(file_id), m.get("caption", ""), style), 500_000)
+    keys = {"inline_keyboard": [[btn("🟢 WhatsApp", "wa"), btn("🎨 Style", "style")]]}
+    await tg("sendSticker", {"chat_id": chat, "reply_markup": json.dumps(keys)},
+             {"sticker": ("s.webp", data, "image/webp")})
+    await redis("INCR", "stats:stickers")
     link = await add_to_pack(user, data)
     if link:
         await say(chat, "✅ Saved to your pack!", [[{"text": "📦 Open my pack", "url": link}]])
     else:
-        await say(chat, "I made the sticker but couldn't save it to a pack. Please try again.")
+        await say(chat, "I couldn't save it to your pack. Please try again.")
 
 ADMIN = int(os.getenv("ADMIN_ID", "0"))
 PRICE = 100  # Stars per 30 days
@@ -186,31 +196,123 @@ async def broadcast(msg_id, cursor):
     await say(ADMIN, f"Sent to {sent} users." + ("" if str(cursor) == "0" else " More remain."),
               None if str(cursor) == "0" else more)
 
+async def bot_name():
+    return (await tg("getMe"))["result"]["username"]
+
+async def premium(chat, uid):
+    ttl = await redis("TTL", f"pro:{uid}")
+    if uid == ADMIN or ttl > 0:
+        left = "Owner access" if uid == ADMIN else f"{ttl // 86400 + 1} days left"
+        return await say(chat, f"⭐ <b>Premium active</b> ({left})\nSend a short video or GIF.")
+    await buy(chat)
+
+async def give(target, days):
+    uid = target if target.isdigit() else await redis("GET", f"name:{target.lstrip('@').lower()}")
+    if not uid:
+        return await say(ADMIN, "User not found. They must message the bot first.")
+    if days:
+        seconds = max(days * 86400, await redis("TTL", f"pro:{uid}"))
+        await redis("SET", f"pro:{uid}", 1, "EX", seconds)
+        await redis("ZADD", "pros", int(time.time()) + seconds, uid)
+        await say(int(uid), f"🎁 You've received {days} days of <b>Premium</b>!")
+    else:
+        await redis("DEL", f"pro:{uid}")
+        await redis("ZREM", "pros", uid)
+    await say(ADMIN, "✅ Done.")
+
+async def admin(chat):
+    users = await redis("SCARD", "users")
+    made = await redis("GET", "stats:stickers") or 0
+    pros = await redis("ZCOUNT", "pros", int(time.time()), "+inf")
+    await say(chat, f"🛠 <b>Admin panel</b>\n\n👥 Users: {users}\n🖼 Photo stickers: {made}\n⭐ Premium: {pros}\n\n"
+                    "<code>/give @username 30</code> add Premium days\n"
+                    "<code>/remove @username</code> remove Premium\n"
+                    "Reply to a message with /broadcast")
+
+async def button(c):
+    data, uid, msg = c["data"], c["from"]["id"], c["message"]
+    chat = msg["chat"]["id"]
+    if data == "premium" or data == "buy":
+        await premium(chat, uid)
+    elif data == "help":
+        await say(chat, "📸 Send a photo, with a caption if you like.\n"
+                        "🟢 <b>WhatsApp:</b> tap the button, save the image, open stickers, tap Create, "
+                        "pick it, then Add to sticker pack.\n"
+                        "🗑 <b>Delete:</b> send me a sticker from your pack.")
+    elif data == "style":
+        await say(chat, "Choose a style, then send a photo:",
+                  [[btn("▢ Rounded", "st:rounded"), btn("◯ Circle", "st:circle"), btn("Plain", "st:plain")]])
+    elif data.startswith("st:"):
+        await redis("SET", f"style:{uid}", data[3:])
+        await say(chat, "✅ Style saved. Send a photo.")
+    elif data == "pack":
+        bot, rows = await bot_name(), []
+        for n in range(1, 11):
+            name = f"u{uid}_{n}_by_{bot}"
+            if not (await tg("getStickerSet", {"name": name}))["ok"]:
+                break
+            rows.append([{"text": f"📦 Pack {n}", "url": f"https://t.me/addstickers/{name}"}])
+        await say(chat, "Your packs:" if rows else "No pack yet. Send a photo!", rows or None)
+    elif data == "share":
+        url = f"https://t.me/share/url?url=https://t.me/{await bot_name()}&text=Make%20your%20own%20stickers"
+        await say(chat, "Invite your friends 💜", [[{"text": "📣 Share Stickora", "url": url}]])
+    elif data == "wa" and msg.get("sticker"):
+        img = Image.open(io.BytesIO(await download(msg["sticker"]["file_id"]))).convert("RGBA")
+        square = Image.new("RGBA", (512, 512))
+        square.paste(img, ((512 - img.width) // 2, (512 - img.height) // 2))
+        png = io.BytesIO()
+        square.save(png, "PNG", optimize=True)
+        await tg("sendDocument", {"chat_id": chat, "caption": "Save this, then in WhatsApp: stickers → Create → Add to sticker pack."},
+                 {"document": ("whatsapp-sticker.png", png.getvalue(), "image/png")})
+    elif data == "del":
+        sticker = msg.get("reply_to_message", {}).get("sticker", {})
+        if sticker.get("set_name", "").startswith(f"u{uid}_"):
+            r = await tg("deleteStickerFromSet", {"sticker": sticker["file_id"]})
+            await say(chat, "🗑 Deleted." if r["ok"] else "Already removed.")
+    elif data.startswith("bc:") and uid == ADMIN:
+        _, msg_id, cursor = data.split(":")
+        await broadcast(int(msg_id), cursor)
+
 async def route(m):
     chat, uid, text = m["chat"]["id"], m["from"]["id"], m.get("text", "")
     await redis("SADD", "users", uid)
+    if name := m["from"].get("username"):
+        await redis("SET", f"name:{name.lower()}", uid)
     doc = m.get("document", {})
     v = m.get("video") or m.get("animation") or (doc if doc.get("mime_type", "").startswith("video/") else None)
     if v:
         return await video(m, v)
-    if text == "/id":
+    if sticker := m.get("sticker"):
+        if not sticker.get("set_name", "").startswith(f"u{uid}_"):
+            return await say(chat, "I can only delete stickers from your own pack.")
+        return await tg("sendMessage", {"chat_id": chat, "text": "Delete this sticker from your pack?",
+            "reply_to_message_id": m["message_id"],
+            "reply_markup": {"inline_keyboard": [[btn("🗑 Delete", "del")]]}})
+    parts = text.split()
+    cmd = parts[0] if parts else ""
+    if cmd == "/id":
         return await say(chat, f"Your ID: <code>{uid}</code>")
-    if text == "/premium":
-        return await buy(chat)
-    if text == "/terms":
-        return await say(chat, "Premium costs Stars every 30 days until cancelled in Telegram settings. "
+    if cmd == "/premium":
+        return await premium(chat, uid)
+    if cmd == "/terms":
+        return await say(chat, "Paid Premium renews every 30 days until cancelled in Telegram settings. "
                                "Only upload content you may use.")
-    if text == "/paysupport":
+    if cmd == "/paysupport":
         return await say(chat, f"Payment problem? Contact {os.getenv('SUPPORT_CONTACT', 'the bot owner')}")
-    if uid == ADMIN and text == "/admin":
-        return await say(chat, f"🛠 <b>Admin</b>\nUsers: {await redis('SCARD', 'users')}\n\n"
-                               "To broadcast: send your message, reply to it with /broadcast.")
-    if uid == ADMIN and text == "/broadcast":
-        target = m.get("reply_to_message")
-        if not target:
-            return await say(chat, "Reply to the message you want to send with /broadcast.")
-        return await say(chat, "Send that message to all users?", [[
-            {"text": "✅ Send", "callback_data": f"bc:{target['message_id']}:0"}]])
+    if uid == ADMIN:
+        if cmd == "/admin":
+            return await admin(chat)
+        if cmd == "/give" and len(parts) >= 2:
+            days = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 30
+            return await give(parts[1], days)
+        if cmd == "/remove" and len(parts) == 2:
+            return await give(parts[1], 0)
+        if cmd == "/broadcast":
+            target = m.get("reply_to_message")
+            if not target:
+                return await say(chat, "Reply to a message with /broadcast.")
+            return await say(chat, "Send that message to all users?",
+                             [[btn("✅ Send", f"bc:{target['message_id']}:0")]])
     await handle(m)
 
 @app.post("/webhook")
@@ -224,17 +326,14 @@ async def webhook(req: Request):
     m = u.get("message")
     if m and (p := m.get("successful_payment")):
         await redis("SET", f"pro:{m['from']['id']}", 1, "EXAT", p["subscription_expiration_date"])
+        await redis("ZADD", "pros", p["subscription_expiration_date"], m["from"]["id"])
         await say(m["chat"]["id"], "✅ Premium is active. Send me a short video or GIF.")
         return {}
     if not await redis("SET", f"upd:{u['update_id']}", 1, "NX", "EX", 86400):
         return {}
     if c := u.get("callback_query"):
         await tg("answerCallbackQuery", {"callback_query_id": c["id"]})
-        if c["data"] == "buy":
-            await buy(c["message"]["chat"]["id"])
-        elif c["data"].startswith("bc:") and c["from"]["id"] == ADMIN:
-            _, msg_id, cursor = c["data"].split(":")
-            await broadcast(int(msg_id), cursor)
+        await button(c)
     elif m and m["chat"]["type"] == "private":
         try:
             await route(m)
